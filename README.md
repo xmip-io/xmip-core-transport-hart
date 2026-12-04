@@ -1,12 +1,12 @@
 # xmip-core-transport-hart
 
-HART transport: the field device protocol on the 4-20 mA loop — short and long frames with an XOR checksum, commands 0 and 1, a Stream written and read in chunks through device-specific commands, burst mode taken as it comes; over a modem's serial port, or field devices on the SDK's in-process bus. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+HART transport: the field device protocol on the 4-20 mA loop — short and long frames with an XOR checksum, commands 0 and 1, a Stream written and read in chunks through device-specific commands, burst mode taken as it comes; over a modem's serial port, or field devices on the SDK's in-process bus. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Location's address is its line: the serial port a HART modem is on, `/dev/ttyUSB0` or `COM3`, at 1200 baud, each frame read by the length it says (`Frame::measure`), as [xmip-core-transport-serial](https://github.com/IlleNilsson/xmip-core-transport-serial) reads M-Bus; or `loopback`, the SDK's in-process multi-drop bus. Every Location naming one port on a node goes through that port, as every serial line does (`Configured::shared_by`). Until 2026-11-25 every address but `loopback` was refused.
+A Location's address is its line: the serial port a HART modem is on, `/dev/ttyUSB0` or `COM3`, at 1200 baud, each frame read by the length it says (`Frame::measure`), as [xmip-core-transport-serial](https://github.com/xmip-io/xmip-core-transport-serial) reads M-Bus; or `loopback`, the SDK's in-process multi-drop bus. Every Location naming one port on a node goes through that port, as every serial line does (`Configured::shared_by`). Until 2026-11-25 every address but `loopback` was refused.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
-A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/IlleNilsson/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
+A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
 
 ## Acknowledgement
 
@@ -22,4 +22,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
