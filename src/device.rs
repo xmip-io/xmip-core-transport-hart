@@ -87,6 +87,7 @@ impl Identity {
 
 /// A field device: an identity, a polling address, a primary variable and
 /// the Stream it holds.
+#[derive(Debug)]
 pub struct Device {
     identity: Identity,
     polling: u8,
@@ -197,12 +198,14 @@ impl Device {
         let Ok(index) = <[u8; 4]>::try_from(data) else {
             return (TOO_FEW_BYTES, Vec::new());
         };
-        let index = u32::from_be_bytes(index) as usize;
         let held = self.held();
         let chunks = held.chunks(self.chunk).count().max(1);
-        if index >= chunks {
+        let Some(index) = usize::try_from(u32::from_be_bytes(index))
+            .ok()
+            .filter(|index| *index < chunks)
+        else {
             return (INVALID_SELECTION, Vec::new());
-        }
+        };
         let last = if index + 1 == chunks { LAST } else { 0 };
         let first = if index == 0 { FIRST } else { 0 };
         let mut out = vec![first | last];
@@ -332,7 +335,7 @@ mod tests {
     fn an_empty_stream_is_one_chunk_each_way() {
         let device = device();
         assert_eq!(write_requests(&[], 100), vec![vec![FIRST | LAST]]);
-        let _ = device.answer(WRITE_STREAM, &[FIRST | LAST]);
+        assert_eq!(device.answer(WRITE_STREAM, &[FIRST | LAST]), [OK, 0]);
         assert_eq!(device.held(), [] as [u8; 0]);
         let answer = device.answer(READ_STREAM, &read_request(0));
         assert_eq!(answered(&answer).expect("ok"), [FIRST | LAST]);
@@ -341,8 +344,8 @@ mod tests {
     #[test]
     fn a_write_that_starts_over_forgets_what_came_before() {
         let device = device();
-        let _ = device.answer(WRITE_STREAM, &[FIRST, 1, 2]);
-        let _ = device.answer(WRITE_STREAM, &[FIRST | LAST, 3]);
+        assert_eq!(device.answer(WRITE_STREAM, &[FIRST, 1, 2]), [OK, 0]);
+        assert_eq!(device.answer(WRITE_STREAM, &[FIRST | LAST, 3]), [OK, 0]);
         assert_eq!(device.held(), [3]);
     }
 }

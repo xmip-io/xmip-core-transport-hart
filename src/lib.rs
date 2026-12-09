@@ -84,6 +84,18 @@ pub struct HartTransport {
     timeout: Duration,
 }
 
+/// The master by its line's name, the device it talks to and its wait.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for HartTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HartTransport")
+            .field("line", &self.line.name())
+            .field("address", &self.address)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 #[cfg(feature = "default")]
 impl HartTransport {
     /// A master on `line`, talking to the device at `address`.
@@ -110,7 +122,7 @@ impl HartTransport {
     /// that is not OK.
     pub fn request(&self, address: &Address, command: u8, data: &[u8]) -> Result<Vec<u8>> {
         let request = Frame::new(Kind::Stx, address.clone(), command, data)?;
-        self.line.transmit(&request.encode())?;
+        self.line.transmit(&request.encode()?)?;
         loop {
             let bytes = self
                 .line
@@ -136,7 +148,9 @@ impl HartTransport {
     /// # Errors
     /// As [`Self::request`].
     pub fn write_stream(&self, address: &Address, bytes: &[u8]) -> Result<()> {
-        let command = u8::try_from(device::WRITE_STREAM).unwrap_or(u8::MAX);
+        // Commands 130 and 131 are one-byte commands: the frame's command
+        // byte is their low byte.
+        let [command, _] = device::WRITE_STREAM.to_le_bytes();
         for request in device::write_requests(bytes, device::MAX_CHUNK) {
             self.request(address, command, &request)?;
         }
@@ -149,7 +163,7 @@ impl HartTransport {
     /// # Errors
     /// As [`Self::request`], or a device that never says "last".
     pub fn read_stream(&self) -> Result<Taken> {
-        let command = u8::try_from(device::READ_STREAM).unwrap_or(u8::MAX);
+        let [command, _] = device::READ_STREAM.to_le_bytes();
         let mut bytes = Vec::new();
         for index in 0..u32::MAX {
             let answer = self.request(&self.address, command, &device::read_request(index))?;
@@ -427,7 +441,7 @@ mod tests {
         let short = Frame::new(Kind::Stx, Address::Short(2), 0, &[1, 2]).expect("short");
         let long = Frame::new(Kind::Ack, identity().address(), 1, &[9]).expect("long");
         for frame in [short, long] {
-            let bytes = frame.encode();
+            let bytes = frame.encode().expect("encode");
             let whole = (1..=bytes.len())
                 .find_map(|read| Frame::measure(&bytes[..read]).expect("measures"))
                 .expect("a length");

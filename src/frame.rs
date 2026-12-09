@@ -181,8 +181,12 @@ impl Frame {
     }
 
     /// The frame as the line carries it, preambles first.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// Data over [`MAX_DATA`], which the byte count cannot say.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let count = u8::try_from(self.data.len())
+            .map_err(|_| protocol_error("more data than one HART frame carries"))?;
         let mut out = vec![PREAMBLE; PREAMBLES];
         let long = if self.address.is_long() {
             LONG_FRAME
@@ -192,11 +196,11 @@ impl Frame {
         out.push(self.kind.bits() | long);
         self.address.encode(self.kind, &mut out);
         out.push(self.command);
-        out.push(u8::try_from(self.data.len()).unwrap_or(u8::MAX));
+        out.push(count);
         out.extend_from_slice(&self.data);
         let check = checksum(&out[PREAMBLES..]);
         out.push(check);
-        out
+        Ok(out)
     }
 
     /// How long the frame opening `read` is, once its bytes say: the rule a
@@ -287,7 +291,7 @@ mod tests {
     #[test]
     fn short_and_long_frames_round_trip_with_their_checksum() {
         let short = Frame::new(Kind::Stx, Address::Short(0), 0, &[]).expect("frame");
-        let bytes = short.encode();
+        let bytes = short.encode().expect("encode");
         assert_eq!(
             bytes,
             [0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x80, 0x00, 0x00, 0x82]
@@ -304,14 +308,14 @@ mod tests {
             &[0, 0, 0x20, 0x41, 0x20, 0, 0],
         )
         .expect("frame");
-        let bytes = long.encode();
+        let bytes = long.encode().expect("encode");
         assert_eq!(bytes[5], 0x86, "long frame ACK");
         assert_eq!(&bytes[6..11], &[0xa6, 0xe5, 0x0a, 0x1b, 0x2c]);
         assert_eq!(Frame::decode(&bytes).expect("decode"), long);
         let burst = Frame::new(Kind::Back, Address::Short(3), 1, &[0; 7]).expect("frame");
-        assert_eq!(burst.encode()[6], 0xc3, "burst bit set");
-        let mut two = burst.encode();
-        two.extend(long.encode());
+        let mut two = burst.encode().expect("encode");
+        assert_eq!(two[6], 0xc3, "burst bit set");
+        two.extend(bytes);
         let (first, taken) = Frame::read(&two).expect("first");
         assert_eq!(first, burst);
         assert_eq!(Frame::read(&two[taken..]).expect("second").0, long);
@@ -320,7 +324,7 @@ mod tests {
     #[test]
     fn what_is_not_a_frame_is_refused() {
         let frame = Frame::new(Kind::Stx, Address::Short(1), 1, &[]).expect("frame");
-        let bytes = frame.encode();
+        let bytes = frame.encode().expect("encode");
         assert!(Frame::decode(&bytes[4..]).is_err(), "one preamble");
         let mut bad = bytes.clone();
         bad[5] = 0x03;
@@ -333,6 +337,11 @@ mod tests {
         trailing.push(0);
         assert!(Frame::decode(&trailing).is_err(), "bytes after");
         assert!(Frame::new(Kind::Stx, Address::Short(1), 1, &[0; 256]).is_err());
+        let over = Frame {
+            data: vec![0; MAX_DATA + 1],
+            ..frame
+        };
+        assert!(over.encode().is_err(), "a count its byte cannot say");
     }
 
     #[test]
