@@ -48,6 +48,8 @@ pub mod frame;
 pub mod loopback;
 
 #[cfg(feature = "default")]
+use std::fmt;
+#[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
@@ -92,8 +94,8 @@ pub struct HartTransport {
 
 /// The master by its line's name, the device it talks to and its wait.
 #[cfg(feature = "default")]
-impl std::fmt::Debug for HartTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for HartTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HartTransport")
             .field("line", &self.line.name())
             .field("address", &self.address)
@@ -117,7 +119,12 @@ impl HartTransport {
     /// `hart://<line>/<address>`.
     #[must_use]
     pub fn origin(&self, address: &Address) -> String {
-        format!("hart://{}/{address}", self.line.name())
+        self.origin_with(address, format_args!(""))
+    }
+
+    /// [`Self::origin`] and `query` after it, written once.
+    fn origin_with(&self, address: &Address, query: fmt::Arguments<'_>) -> String {
+        format!("hart://{}/{address}{query}", self.line.name())
     }
 
     /// Ask the device at `address` `command` with `data`; its answer past
@@ -127,8 +134,8 @@ impl HartTransport {
     /// No answer in time, an answer to something else, or a response code
     /// that is not OK.
     pub fn request(&self, address: &Address, command: u8, data: &[u8]) -> Result<Vec<u8>> {
-        let request = Frame::new(Kind::Stx, address.clone(), command, data)?;
-        self.line.transmit(&request.encode()?)?;
+        let request = Frame::encoded(Kind::Stx, address, command, data)?;
+        self.line.transmit(&request)?;
         loop {
             let bytes = self
                 .line
@@ -176,7 +183,7 @@ impl HartTransport {
             let (last, chunk) = device::read_answer(&answer)?;
             bytes.extend_from_slice(chunk);
             if last {
-                let origin = format!("{}?command={command}", self.origin(&self.address));
+                let origin = self.origin_with(&self.address, format_args!("?command={command}"));
                 return Ok(
                     Taken::new(origin, bytes).observing(HART_ADDRESS, self.address.to_string())
                 );
@@ -198,11 +205,13 @@ impl HartTransport {
         };
         let frame = Frame::decode(&bytes)?;
         let address = frame.address.to_string();
-        let origin = format!(
-            "{}?command={}&burst={}",
-            self.origin(&frame.address),
-            frame.command,
-            frame.kind == Kind::Back
+        let origin = self.origin_with(
+            &frame.address,
+            format_args!(
+                "?command={}&burst={}",
+                frame.command,
+                frame.kind == Kind::Back
+            ),
         );
         Ok(Some(
             Arrived::whole(

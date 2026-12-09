@@ -160,9 +160,7 @@ impl Device {
     /// Command 1's answer: the units code and the value as a float.
     #[must_use]
     fn primary_variable(&self) -> Vec<u8> {
-        let mut out = vec![self.units];
-        out.extend_from_slice(&self.primary_variable.to_be_bytes());
-        out
+        [&[self.units][..], &self.primary_variable.to_be_bytes()].concat()
     }
 
     /// The answer to `command` with `data`: two status bytes, then the
@@ -176,9 +174,7 @@ impl Device {
             READ_STREAM => self.read(data),
             _ => (NOT_IMPLEMENTED, Vec::new()),
         };
-        let mut out = vec![code, 0];
-        out.extend(body);
-        out
+        [&[code, 0][..], &body].concat()
     }
 
     fn write(&self, data: &[u8]) -> u8 {
@@ -204,7 +200,8 @@ impl Device {
         let Some(&index) = data.as_array::<4>() else {
             return (TOO_FEW_BYTES, Vec::new());
         };
-        let held = self.held();
+        // The Stream read where it is held, not copied for each chunk.
+        let held = self.held.locked();
         // A chunk of nothing is a chunk of one: no read divides by zero.
         let size = self.chunk.max(1);
         let chunks = held.chunks(size).count().max(1);
@@ -220,8 +217,9 @@ impl Device {
             0
         };
         let first = if index == 0 { FIRST } else { 0 };
-        let mut out = vec![first | last];
-        out.extend_from_slice(held.chunks(size).nth(index).unwrap_or(&[]));
+        let chunk = held.chunks(size).nth(index).unwrap_or(&[]);
+        let out = [&[first | last][..], chunk].concat();
+        drop(held);
         (OK, out)
     }
 }

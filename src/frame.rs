@@ -174,9 +174,7 @@ impl Frame {
     /// # Errors
     /// Data over [`MAX_DATA`].
     pub fn new(kind: Kind, address: Address, command: u8, data: &[u8]) -> Result<Self> {
-        if data.len() > MAX_DATA {
-            return Err(protocol_error("more data than one HART frame carries"));
-        }
+        carried(data)?;
         Ok(Self {
             kind,
             address,
@@ -190,23 +188,17 @@ impl Frame {
     /// # Errors
     /// Data over [`MAX_DATA`], which the byte count cannot say.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let count = u8::try_from(self.data.len()).map_err(|error| {
-            protocol_error(format!("more data than one HART frame carries: {error}"))
-        })?;
-        let long = if self.address.is_long() {
-            LONG_FRAME
-        } else {
-            0
-        };
-        let mut body = vec![self.kind.bits() | long];
-        self.address.encode(self.kind, &mut body);
-        body.push(self.command);
-        body.push(count);
-        body.extend_from_slice(&self.data);
-        let mut out = vec![PREAMBLE; PREAMBLES];
-        out.extend_from_slice(&body);
-        out.push(checksum(&body));
-        Ok(out)
+        written(self.kind, &self.address, self.command, &self.data)
+    }
+
+    /// The frame [`Frame::new`] makes of these parts as the line carries
+    /// it, written from them without the frame.
+    ///
+    /// # Errors
+    /// Data over [`MAX_DATA`].
+    pub fn encoded(kind: Kind, address: &Address, command: u8, data: &[u8]) -> Result<Vec<u8>> {
+        carried(data)?;
+        written(kind, address, command, data)
     }
 
     /// How long the frame opening `read` is, once its bytes say: the rule a
@@ -298,6 +290,35 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+
+/// Whether one frame carries `data`.
+fn carried(data: &[u8]) -> Result<()> {
+    if data.len() > MAX_DATA {
+        return Err(protocol_error("more data than one HART frame carries"));
+    }
+    Ok(())
+}
+
+/// The frame of these parts as the line carries it, preambles first.
+fn written(kind: Kind, address: &Address, command: u8, data: &[u8]) -> Result<Vec<u8>> {
+    let count = u8::try_from(data.len()).map_err(|error| {
+        protocol_error(format!("more data than one HART frame carries: {error}"))
+    })?;
+    let long = if address.is_long() { LONG_FRAME } else { 0 };
+    // The preambles, then what the checksum covers: the delimiter, at most
+    // five bytes of address, the command, the count and the data; then the
+    // checksum.
+    let mut out = Vec::with_capacity(data.len().saturating_add(PREAMBLES + 9));
+    out.resize(PREAMBLES, PREAMBLE);
+    out.push(kind.bits() | long);
+    address.encode(kind, &mut out);
+    out.push(command);
+    out.push(count);
+    out.extend_from_slice(data);
+    let check = checksum(out.get(PREAMBLES..).unwrap_or_default());
+    out.push(check);
+    Ok(out)
 }
 
 /// The XOR of every byte from the delimiter to the last data byte.
