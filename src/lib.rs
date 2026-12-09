@@ -284,18 +284,12 @@ mod tests {
     use sdk::serial::Bus;
     use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, given};
 
     #[test]
     fn hart_declares_its_settings_and_reads_through_them() {
-        assert_eq!(HartTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            (
-                "device".to_string(),
-                Given::Text("26-e5-0a1b2c".to_string()),
-            ),
-            ("timeout".to_string(), Given::Text("250ms".to_string())),
-        ];
+        HartTransport::SETTINGS.assert_sound();
+        let given = [given("device", "26-e5-0a1b2c"), given("timeout", "250ms")];
         let built = HartTransport::open("loopback", Applies::Send, &given).expect("built");
         assert_eq!(built.address, identity().address());
         assert_eq!(built.timeout, Duration::from_millis(250));
