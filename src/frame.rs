@@ -79,27 +79,30 @@ impl Address {
     /// # Errors
     /// A polling address over 63, or hex that does not read.
     pub fn parse(text: &str) -> Result<Self> {
-        let refused = || protocol_error(format!("{text:?} is not a HART address"));
-        let mut parts = text.split('-');
+        let refused = |why: &dyn fmt::Display| {
+            protocol_error(format!("{text:?} is not a HART address: {why}"))
+        };
+        let parts = "one part or three";
+        let mut split = text.split('-');
         let (Some(first), second, third, None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+            (split.next(), split.next(), split.next(), split.next())
         else {
-            return Err(refused());
+            return Err(refused(&parts));
         };
         match (second, third) {
             (None, None) => {
-                let polling: u8 = first.parse().map_err(|_| refused())?;
+                let polling: u8 = first.parse().map_err(|error| refused(&error))?;
                 if polling > 63 {
                     return Err(protocol_error("a polling address over 63"));
                 }
                 Ok(Self::Short(polling))
             }
             (Some(device_type), Some(device_id)) => Ok(Self::Long {
-                manufacturer: codec::hex::number(first).map_err(|_| refused())?,
-                device_type: codec::hex::number(device_type).map_err(|_| refused())?,
-                device_id: codec::hex::number(device_id).map_err(|_| refused())?,
+                manufacturer: codec::hex::number(first).map_err(|error| refused(&error))?,
+                device_type: codec::hex::number(device_type).map_err(|error| refused(&error))?,
+                device_id: codec::hex::number(device_id).map_err(|error| refused(&error))?,
             }),
-            _ => Err(refused()),
+            _ => Err(refused(&parts)),
         }
     }
 
@@ -123,20 +126,22 @@ impl Address {
         }
     }
 
-    fn decode(bytes: &[u8], long: bool) -> Result<(Self, usize)> {
+    /// The address opening `bytes`, and the bytes after it.
+    fn decode(bytes: &[u8], long: bool) -> Result<(Self, &[u8])> {
         let short = || protocol_error("a frame cut off inside its address");
-        let first = *bytes.first().ok_or_else(short)?;
+        let (first, rest) = bytes.split_first().ok_or_else(short)?;
         if !long {
-            return Ok((Self::Short(first & 0x3f), 1));
+            return Ok((Self::Short(first & 0x3f), rest));
         }
-        let rest = bytes.get(1..5).ok_or_else(short)?;
+        let ([device_type, id @ ..], rest) = rest.split_first_chunk::<4>().ok_or_else(short)?;
+        let [high, middle, low] = *id;
         Ok((
             Self::Long {
                 manufacturer: first & 0x3f,
-                device_type: rest[0],
-                device_id: u32::from_be_bytes([0, rest[1], rest[2], rest[3]]),
+                device_type: *device_type,
+                device_id: u32::from_be_bytes([0, high, middle, low]),
             },
-            5,
+            rest,
         ))
     }
 }
@@ -185,21 +190,22 @@ impl Frame {
     /// # Errors
     /// Data over [`MAX_DATA`], which the byte count cannot say.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let count = u8::try_from(self.data.len())
-            .map_err(|_| protocol_error("more data than one HART frame carries"))?;
-        let mut out = vec![PREAMBLE; PREAMBLES];
+        let count = u8::try_from(self.data.len()).map_err(|error| {
+            protocol_error(format!("more data than one HART frame carries: {error}"))
+        })?;
         let long = if self.address.is_long() {
             LONG_FRAME
         } else {
             0
         };
-        out.push(self.kind.bits() | long);
-        self.address.encode(self.kind, &mut out);
-        out.push(self.command);
-        out.push(count);
-        out.extend_from_slice(&self.data);
-        let check = checksum(&out[PREAMBLES..]);
-        out.push(check);
+        let mut body = vec![self.kind.bits() | long];
+        self.address.encode(self.kind, &mut body);
+        body.push(self.command);
+        body.push(count);
+        body.extend_from_slice(&self.data);
+        let mut out = vec![PREAMBLE; PREAMBLES];
+        out.extend_from_slice(&body);
+        out.push(checksum(&body));
         Ok(out)
     }
 
@@ -223,11 +229,21 @@ impl Frame {
             return Err(protocol_error("fewer than two preambles"));
         }
         Kind::from_bits(delimiter)?;
-        let address = if delimiter & LONG_FRAME == 0 { 1 } else { 5 };
-        let count_at = preambles + 1 + address + 1;
-        Ok(read
-            .get(count_at)
-            .map(|count| count_at + 1 + usize::from(*count) + 1))
+        // The delimiter, the address and the command, then the byte count.
+        let count_at = if delimiter & LONG_FRAME == 0 {
+            1 + 1 + 1
+        } else {
+            1 + 5 + 1
+        };
+        let counted = read.get(preambles..).and_then(|frame| frame.get(count_at));
+        // At most twenty preambles, eight bytes of header and a byte's
+        // count of data: far below the top of a `usize`.
+        Ok(counted.map(|count| {
+            preambles
+                .saturating_add(count_at)
+                .saturating_add(usize::from(*count))
+                .saturating_add(1 + 1)
+        }))
     }
 
     /// The frame at the start of `bytes`, and how many bytes it took.
@@ -241,27 +257,33 @@ impl Frame {
             return Err(protocol_error("fewer than two preambles"));
         }
         let cut = || protocol_error("a frame cut off before its checksum");
-        let body = &bytes[preambles..];
-        let delimiter = *body.first().ok_or_else(cut)?;
-        let kind = Kind::from_bits(delimiter)?;
-        let (address, taken) = Address::decode(&body[1..], delimiter & LONG_FRAME != 0)?;
-        let at = 1 + taken;
-        let command = *body.get(at).ok_or_else(cut)?;
-        let count = usize::from(*body.get(at + 1).ok_or_else(cut)?);
-        let data = body.get(at + 2..at + 2 + count).ok_or_else(cut)?;
-        let end = at + 2 + count;
-        let check = *body.get(end).ok_or_else(cut)?;
-        if checksum(&body[..end]) != check {
+        let body = bytes.get(preambles..).ok_or_else(cut)?;
+        let (delimiter, after) = body.split_first().ok_or_else(cut)?;
+        let kind = Kind::from_bits(*delimiter)?;
+        let (address, after) = Address::decode(after, delimiter & LONG_FRAME != 0)?;
+        let ([command, count], after) = after.split_first_chunk::<2>().ok_or_else(cut)?;
+        let (data, after) = after
+            .split_at_checked(usize::from(*count))
+            .ok_or_else(cut)?;
+        let (_, after) = after.split_first().ok_or_else(cut)?;
+        // What is left is the tail of `bytes`, and the frame all before it.
+        // The checksum is the parity of the delimiter to the data, so the
+        // parity of them and it is zero.
+        let taken = bytes.len().saturating_sub(after.len());
+        let frame = body
+            .get(..body.len().saturating_sub(after.len()))
+            .ok_or_else(cut)?;
+        if checksum(frame) != 0 {
             return Err(protocol_error("a checksum that does not check"));
         }
         Ok((
             Self {
                 kind,
                 address,
-                command,
+                command: *command,
                 data: data.to_vec(),
             },
-            preambles + end + 1,
+            taken,
         ))
     }
 
@@ -287,6 +309,7 @@ pub fn checksum(bytes: &[u8]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn short_and_long_frames_round_trip_with_their_checksum() {
@@ -325,23 +348,26 @@ mod tests {
     fn what_is_not_a_frame_is_refused() {
         let frame = Frame::new(Kind::Stx, Address::Short(1), 1, &[]).expect("frame");
         let bytes = frame.encode().expect("encode");
-        assert!(Frame::decode(&bytes[4..]).is_err(), "one preamble");
+        assert_matches!(Frame::decode(&bytes[4..]), Err(_), "one preamble");
         let mut bad = bytes.clone();
         bad[5] = 0x03;
-        assert!(Frame::decode(&bad).is_err(), "delimiter");
+        assert_matches!(Frame::decode(&bad), Err(_), "delimiter");
         let mut bad = bytes.clone();
         bad[9] ^= 1;
-        assert!(Frame::decode(&bad).is_err(), "checksum");
-        assert!(Frame::decode(&bytes[..8]).is_err(), "cut off");
+        assert_matches!(Frame::decode(&bad), Err(_), "checksum");
+        assert_matches!(Frame::decode(&bytes[..8]), Err(_), "cut off");
         let mut trailing = bytes;
         trailing.push(0);
-        assert!(Frame::decode(&trailing).is_err(), "bytes after");
-        assert!(Frame::new(Kind::Stx, Address::Short(1), 1, &[0; 256]).is_err());
+        assert_matches!(Frame::decode(&trailing), Err(_), "bytes after");
+        assert_matches!(
+            Frame::new(Kind::Stx, Address::Short(1), 1, &[0; 256]),
+            Err(_)
+        );
         let over = Frame {
             data: vec![0; MAX_DATA + 1],
             ..frame
         };
-        assert!(over.encode().is_err(), "a count its byte cannot say");
+        assert_matches!(over.encode(), Err(_), "a count its byte cannot say");
     }
 
     #[test]
@@ -358,9 +384,9 @@ mod tests {
             }
         );
         assert_eq!(long.to_string(), "26-e5-0a1b2c");
-        assert!(Address::parse("64").is_err());
-        assert!(Address::parse("zz").is_err());
-        assert!(Address::parse("26-e5").is_err());
-        assert!(Address::parse("26-e5-0a-1b").is_err());
+        assert_matches!(Address::parse("64"), Err(_));
+        assert_matches!(Address::parse("zz"), Err(_));
+        assert_matches!(Address::parse("26-e5"), Err(_));
+        assert_matches!(Address::parse("26-e5-0a-1b"), Err(_));
     }
 }

@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// Bytes off the wire are a Party's: arithmetic on them is checked, and every
+// index into them is a `get`. A test indexes the bytes it built itself.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive from HART field devices. One command's data is one
 //! Stream: a burst-mode device's variable as it comes, or a Stream the
@@ -296,6 +302,7 @@ mod tests {
     use super::*;
     use crate::loopback::OnTheBus;
     use sdk::serial::Bus;
+    use std::assert_matches;
     use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
     use xcore::settings::{Applies, Given};
@@ -370,8 +377,8 @@ mod tests {
             .send("hart://loopback/26-e5-0a1b2c", b"")
             .expect("empty");
         assert_eq!(master.read_stream().expect("reading").bytes, [] as [u8; 0]);
-        assert!(master.ceiling().is_none());
-        assert!(master.refuses(&long).is_none());
+        assert_matches!(master.ceiling(), None);
+        assert_matches!(master.refuses(&long), None);
     }
 
     #[test]
@@ -420,10 +427,9 @@ mod tests {
             .identify()
             .expect_err("silence");
         assert!(error.retryable, "a device may be slow to answer");
-        assert!(
-            master(&bus, Address::Short(0))
-                .send("hart://loopback/64", b"x")
-                .is_err(),
+        assert_matches!(
+            master(&bus, Address::Short(0)).send("hart://loopback/64", b"x"),
+            Err(_),
             "not an address"
         );
         assert_eq!(
@@ -447,8 +453,8 @@ mod tests {
                 .expect("a length");
             assert_eq!(whole, bytes.len());
         }
-        assert!(Frame::measure(&[0xff, 0x02]).is_err(), "one preamble");
-        assert!(Frame::measure(&[0xff; 21]).is_err(), "no end of preambles");
+        assert_matches!(Frame::measure(&[0xff, 0x02]), Err(_), "one preamble");
+        assert_matches!(Frame::measure(&[0xff; 21]), Err(_), "no end of preambles");
     }
 
     #[test]
