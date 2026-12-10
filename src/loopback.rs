@@ -27,6 +27,7 @@ use crate::device::{self, Device, Identity};
 use crate::frame::{Address, Frame, Kind};
 
 /// A field device as a device on the bus.
+#[derive(Debug)]
 pub struct OnTheBus(pub Arc<Device>);
 
 impl OnTheBus {
@@ -38,7 +39,7 @@ impl OnTheBus {
     pub fn burst(&self) -> Result<Vec<u8>> {
         let address = self.0.identity().address();
         let data = self.0.answer(device::READ_PRIMARY_VARIABLE, &[]);
-        Ok(Frame::new(Kind::Back, address, 1, &data)?.encode())
+        Frame::encoded(Kind::Back, &address, 1, &data)
     }
 }
 
@@ -49,9 +50,7 @@ impl serial::Device for OnTheBus {
             return Ok(None);
         }
         let data = self.0.answer(u16::from(frame.command), &frame.data);
-        Ok(Some(
-            Frame::new(Kind::Ack, frame.address, frame.command, &data)?.encode(),
-        ))
+        Frame::encoded(Kind::Ack, &frame.address, frame.command, &data).map(Some)
     }
 }
 

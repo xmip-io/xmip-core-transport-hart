@@ -74,19 +74,22 @@ impl Identity {
     /// # Errors
     /// An answer shorter than twelve bytes or not opening with 254.
     pub fn from_identify(data: &[u8]) -> Result<Self> {
-        if data.len() < 12 || data[0] != 254 {
+        // The device identifier is the answer's tenth to twelfth bytes.
+        let answer = data.first_chunk::<12>();
+        let Some(&[254, manufacturer, device_type, .., high, middle, low]) = answer else {
             return Err(protocol_error("not a command 0 answer"));
-        }
+        };
         Ok(Self {
-            manufacturer: data[1],
-            device_type: data[2],
-            device_id: u32::from_be_bytes([0, data[9], data[10], data[11]]),
+            manufacturer,
+            device_type,
+            device_id: u32::from_be_bytes([0, high, middle, low]),
         })
     }
 }
 
 /// A field device: an identity, a polling address, a primary variable and
 /// the Stream it holds.
+#[derive(Debug)]
 pub struct Device {
     identity: Identity,
     polling: u8,
@@ -157,9 +160,7 @@ impl Device {
     /// Command 1's answer: the units code and the value as a float.
     #[must_use]
     fn primary_variable(&self) -> Vec<u8> {
-        let mut out = vec![self.units];
-        out.extend_from_slice(&self.primary_variable.to_be_bytes());
-        out
+        [&[self.units][..], &self.primary_variable.to_be_bytes()].concat()
     }
 
     /// The answer to `command` with `data`: two status bytes, then the
@@ -173,40 +174,52 @@ impl Device {
             READ_STREAM => self.read(data),
             _ => (NOT_IMPLEMENTED, Vec::new()),
         };
-        let mut out = vec![code, 0];
-        out.extend(body);
-        out
+        [&[code, 0][..], &body].concat()
     }
 
     fn write(&self, data: &[u8]) -> u8 {
         let Some((flags, chunk)) = data.split_first() else {
             return TOO_FEW_BYTES;
         };
-        let mut arriving = self.arriving.locked();
-        if flags & FIRST != 0 {
-            arriving.clear();
-        }
-        arriving.extend_from_slice(chunk);
-        if flags & LAST != 0 {
-            *self.held.locked() = std::mem::take(&mut arriving);
-        }
+        let complete = {
+            let mut arriving = self.arriving.locked();
+            if flags & FIRST != 0 {
+                arriving.clear();
+            }
+            arriving.extend_from_slice(chunk);
+            if flags & LAST == 0 {
+                return OK;
+            }
+            std::mem::take(&mut *arriving)
+        };
+        *self.held.locked() = complete;
         OK
     }
 
     fn read(&self, data: &[u8]) -> (u8, Vec<u8>) {
-        let Ok(index) = <[u8; 4]>::try_from(data) else {
+        let Some(&index) = data.as_array::<4>() else {
             return (TOO_FEW_BYTES, Vec::new());
         };
-        let index = u32::from_be_bytes(index) as usize;
-        let held = self.held();
-        let chunks = held.chunks(self.chunk).count().max(1);
-        if index >= chunks {
+        // The Stream read where it is held, not copied for each chunk.
+        let held = self.held.locked();
+        // A chunk of nothing is a chunk of one: no read divides by zero.
+        let size = self.chunk.max(1);
+        let chunks = held.chunks(size).count().max(1);
+        let Some(index) = usize::try_from(u32::from_be_bytes(index))
+            .ok()
+            .filter(|index| *index < chunks)
+        else {
             return (INVALID_SELECTION, Vec::new());
-        }
-        let last = if index + 1 == chunks { LAST } else { 0 };
+        };
+        let last = if index == chunks.saturating_sub(1) {
+            LAST
+        } else {
+            0
+        };
         let first = if index == 0 { FIRST } else { 0 };
-        let mut out = vec![first | last];
-        out.extend_from_slice(held.chunks(self.chunk).nth(index).unwrap_or(&[]));
+        let chunk = held.chunks(size).nth(index).unwrap_or(&[]);
+        let out = [&[first | last][..], chunk].concat();
+        drop(held);
         (OK, out)
     }
 }
@@ -236,24 +249,22 @@ pub fn write_requests(bytes: &[u8], chunk: usize) -> Vec<Vec<u8>> {
     } else {
         bytes.chunks(chunk).collect()
     };
-    let count = pieces.len();
+    // At least one piece, so the last is one below the count.
+    let last = pieces.len().saturating_sub(1);
     pieces
         .into_iter()
         .enumerate()
         .map(|(i, piece)| {
-            let flags = if i == 0 { FIRST } else { 0 } | if i + 1 == count { LAST } else { 0 };
-            let mut out = Vec::with_capacity(piece.len() + 1);
-            out.push(flags);
-            out.extend_from_slice(piece);
-            out
+            let flags = if i == 0 { FIRST } else { 0 } | if i == last { LAST } else { 0 };
+            [&[flags][..], piece].concat()
         })
         .collect()
 }
 
 /// The command 131 request for chunk `index`.
 #[must_use]
-pub fn read_request(index: u32) -> Vec<u8> {
-    index.to_be_bytes().to_vec()
+pub const fn read_request(index: u32) -> [u8; 4] {
+    index.to_be_bytes()
 }
 
 /// A command 131 answer's data: whether it was the last chunk, and the bytes.
@@ -270,6 +281,7 @@ pub fn read_answer(data: &[u8]) -> Result<(bool, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn device() -> Device {
         Device::new(Identity {
@@ -292,9 +304,9 @@ mod tests {
         let pv = device.answer(READ_PRIMARY_VARIABLE, &[]);
         assert_eq!(answered(&pv).expect("ok"), [12, 0x40, 0x90, 0, 0]);
         assert_eq!(device.answer(77, &[])[0], NOT_IMPLEMENTED);
-        assert!(answered(&[NOT_IMPLEMENTED, 0]).is_err());
-        assert!(answered(&[]).is_err());
-        assert!(Identity::from_identify(&[1, 2, 3]).is_err());
+        assert_matches!(answered(&[NOT_IMPLEMENTED, 0]), Err(_));
+        assert_matches!(answered(&[]), Err(_));
+        assert_matches!(Identity::from_identify(&[1, 2, 3]), Err(_));
     }
 
     #[test]
@@ -325,14 +337,14 @@ mod tests {
         );
         assert_eq!(device.answer(READ_STREAM, &[1])[0], TOO_FEW_BYTES);
         assert_eq!(device.answer(WRITE_STREAM, &[])[0], TOO_FEW_BYTES);
-        assert!(read_answer(&[]).is_err());
+        assert_matches!(read_answer(&[]), Err(_));
     }
 
     #[test]
     fn an_empty_stream_is_one_chunk_each_way() {
         let device = device();
         assert_eq!(write_requests(&[], 100), vec![vec![FIRST | LAST]]);
-        let _ = device.answer(WRITE_STREAM, &[FIRST | LAST]);
+        assert_eq!(device.answer(WRITE_STREAM, &[FIRST | LAST]), [OK, 0]);
         assert_eq!(device.held(), [] as [u8; 0]);
         let answer = device.answer(READ_STREAM, &read_request(0));
         assert_eq!(answered(&answer).expect("ok"), [FIRST | LAST]);
@@ -341,8 +353,8 @@ mod tests {
     #[test]
     fn a_write_that_starts_over_forgets_what_came_before() {
         let device = device();
-        let _ = device.answer(WRITE_STREAM, &[FIRST, 1, 2]);
-        let _ = device.answer(WRITE_STREAM, &[FIRST | LAST, 3]);
+        assert_eq!(device.answer(WRITE_STREAM, &[FIRST, 1, 2]), [OK, 0]);
+        assert_eq!(device.answer(WRITE_STREAM, &[FIRST | LAST, 3]), [OK, 0]);
         assert_eq!(device.held(), [3]);
     }
 }

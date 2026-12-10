@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// Bytes off the wire are a Party's: arithmetic on them is checked, and every
+// index into them is a `get`. A test indexes the bytes it built itself.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive from HART field devices. One command's data is one
 //! Stream: a burst-mode device's variable as it comes, or a Stream the
@@ -42,6 +48,8 @@ pub mod frame;
 pub mod loopback;
 
 #[cfg(feature = "default")]
+use std::fmt;
+#[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
 use std::time::Duration;
@@ -84,6 +92,18 @@ pub struct HartTransport {
     timeout: Duration,
 }
 
+/// The master by its line's name, the device it talks to and its wait.
+#[cfg(feature = "default")]
+impl fmt::Debug for HartTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HartTransport")
+            .field("line", &self.line.name())
+            .field("address", &self.address)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 #[cfg(feature = "default")]
 impl HartTransport {
     /// A master on `line`, talking to the device at `address`.
@@ -99,7 +119,12 @@ impl HartTransport {
     /// `hart://<line>/<address>`.
     #[must_use]
     pub fn origin(&self, address: &Address) -> String {
-        format!("hart://{}/{address}", self.line.name())
+        self.origin_with(address, format_args!(""))
+    }
+
+    /// [`Self::origin`] and `query` after it, written once.
+    fn origin_with(&self, address: &Address, query: fmt::Arguments<'_>) -> String {
+        format!("hart://{}/{address}{query}", self.line.name())
     }
 
     /// Ask the device at `address` `command` with `data`; its answer past
@@ -109,8 +134,8 @@ impl HartTransport {
     /// No answer in time, an answer to something else, or a response code
     /// that is not OK.
     pub fn request(&self, address: &Address, command: u8, data: &[u8]) -> Result<Vec<u8>> {
-        let request = Frame::new(Kind::Stx, address.clone(), command, data)?;
-        self.line.transmit(&request.encode())?;
+        let request = Frame::encoded(Kind::Stx, address, command, data)?;
+        self.line.transmit(&request)?;
         loop {
             let bytes = self
                 .line
@@ -136,7 +161,9 @@ impl HartTransport {
     /// # Errors
     /// As [`Self::request`].
     pub fn write_stream(&self, address: &Address, bytes: &[u8]) -> Result<()> {
-        let command = u8::try_from(device::WRITE_STREAM).unwrap_or(u8::MAX);
+        // Commands 130 and 131 are one-byte commands: the frame's command
+        // byte is their low byte.
+        let [command, _] = device::WRITE_STREAM.to_le_bytes();
         for request in device::write_requests(bytes, device::MAX_CHUNK) {
             self.request(address, command, &request)?;
         }
@@ -149,14 +176,14 @@ impl HartTransport {
     /// # Errors
     /// As [`Self::request`], or a device that never says "last".
     pub fn read_stream(&self) -> Result<Taken> {
-        let command = u8::try_from(device::READ_STREAM).unwrap_or(u8::MAX);
+        let [command, _] = device::READ_STREAM.to_le_bytes();
         let mut bytes = Vec::new();
         for index in 0..u32::MAX {
             let answer = self.request(&self.address, command, &device::read_request(index))?;
             let (last, chunk) = device::read_answer(&answer)?;
             bytes.extend_from_slice(chunk);
             if last {
-                let origin = format!("{}?command={command}", self.origin(&self.address));
+                let origin = self.origin_with(&self.address, format_args!("?command={command}"));
                 return Ok(
                     Taken::new(origin, bytes).observing(HART_ADDRESS, self.address.to_string())
                 );
@@ -178,11 +205,13 @@ impl HartTransport {
         };
         let frame = Frame::decode(&bytes)?;
         let address = frame.address.to_string();
-        let origin = format!(
-            "{}?command={}&burst={}",
-            self.origin(&frame.address),
-            frame.command,
-            frame.kind == Kind::Back
+        let origin = self.origin_with(
+            &frame.address,
+            format_args!(
+                "?command={}&burst={}",
+                frame.command,
+                frame.kind == Kind::Back
+            ),
         );
         Ok(Some(
             Arrived::whole(
@@ -282,6 +311,7 @@ mod tests {
     use super::*;
     use crate::loopback::OnTheBus;
     use sdk::serial::Bus;
+    use std::assert_matches;
     use transport::loopback::Loopback;
     use transport::payload::edge_payloads;
     use xcore::settings::{Applies, given};
@@ -350,8 +380,8 @@ mod tests {
             .send("hart://loopback/26-e5-0a1b2c", b"")
             .expect("empty");
         assert_eq!(master.read_stream().expect("reading").bytes, [] as [u8; 0]);
-        assert!(master.ceiling().is_none());
-        assert!(master.refuses(&long).is_none());
+        assert_matches!(master.ceiling(), None);
+        assert_matches!(master.refuses(&long), None);
     }
 
     #[test]
@@ -400,10 +430,9 @@ mod tests {
             .identify()
             .expect_err("silence");
         assert!(error.retryable, "a device may be slow to answer");
-        assert!(
-            master(&bus, Address::Short(0))
-                .send("hart://loopback/64", b"x")
-                .is_err(),
+        assert_matches!(
+            master(&bus, Address::Short(0)).send("hart://loopback/64", b"x"),
+            Err(_),
             "not an address"
         );
         assert_eq!(
@@ -421,14 +450,14 @@ mod tests {
         let short = Frame::new(Kind::Stx, Address::Short(2), 0, &[1, 2]).expect("short");
         let long = Frame::new(Kind::Ack, identity().address(), 1, &[9]).expect("long");
         for frame in [short, long] {
-            let bytes = frame.encode();
+            let bytes = frame.encode().expect("encode");
             let whole = (1..=bytes.len())
                 .find_map(|read| Frame::measure(&bytes[..read]).expect("measures"))
                 .expect("a length");
             assert_eq!(whole, bytes.len());
         }
-        assert!(Frame::measure(&[0xff, 0x02]).is_err(), "one preamble");
-        assert!(Frame::measure(&[0xff; 21]).is_err(), "no end of preambles");
+        assert_matches!(Frame::measure(&[0xff, 0x02]), Err(_), "one preamble");
+        assert_matches!(Frame::measure(&[0xff; 21]), Err(_), "no end of preambles");
     }
 
     #[test]
