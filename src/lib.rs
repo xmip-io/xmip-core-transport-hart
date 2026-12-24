@@ -203,7 +203,7 @@ impl HartTransport {
         let Some(bytes) = self.line.receive(self.timeout)? else {
             return Ok(None);
         };
-        let frame = Frame::decode(&bytes)?;
+        let frame = transport::turned::frame(Frame::decode(&bytes))?;
         let address = frame.address.to_string();
         let origin = self.origin_with(
             &frame.address,
@@ -216,7 +216,7 @@ impl HartTransport {
         Ok(Some(
             Arrived::whole(
                 origin,
-                device::answered(&frame.data)?.to_vec(),
+                transport::turned::frame(device::answered(&frame.data))?.to_vec(),
                 Acknowledgement::at_most_once(AT_MOST_ONCE),
             )
             .observing(HART_ADDRESS, address),
