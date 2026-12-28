@@ -4,7 +4,7 @@
 //! low byte.
 //!
 //! Command 0 identifies the device, command 1 reads its primary variable,
-//! and two device-specific commands carry a Stream: 130 writes it a chunk
+//! and two device-specific commands carry a Stream: 130 writes it a fragment
 //! at a time, 131 reads it back the same way. That is how a HART device
 //! takes something larger than a frame — configuration, a totaliser log —
 //! and it is what a Location sends.
@@ -12,7 +12,8 @@
 use std::sync::Mutex;
 use xcore::lock::Locked;
 
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
+use transport::fragmented::{self, Named, Reassembly};
 
 use crate::frame::Address;
 
@@ -20,19 +21,14 @@ use crate::frame::Address;
 pub const IDENTIFY: u16 = 0;
 /// Read primary variable.
 pub const READ_PRIMARY_VARIABLE: u16 = 1;
-/// Write one chunk of a Stream: a flags byte, then the bytes.
+/// Write one fragment of a Stream (`transport::fragmented`).
 pub const WRITE_STREAM: u16 = 130;
-/// Read one chunk of a Stream: a chunk index, answered with a flags byte
-/// and the bytes.
+/// Read one fragment of a Stream: its index, answered with the fragment.
 pub const READ_STREAM: u16 = 131;
 
-/// The chunk is the Stream's first.
-pub const FIRST: u8 = 0x40;
-/// The chunk is the Stream's last.
-pub const LAST: u8 = 0x80;
-/// The most a chunk holds on the wire: the frame's data less a flags byte
-/// and, on the way back, the two status bytes.
-pub const MAX_CHUNK: usize = 252;
+/// The most a fragment holds on the wire: the frame's data less, on the way
+/// back, the two status bytes.
+pub const MAX_FRAGMENT: usize = 253;
 
 /// The response codes a device answers with in the first status byte.
 pub const OK: u8 = 0;
@@ -87,6 +83,20 @@ impl Identity {
     }
 }
 
+/// The Stream a device holds, and what its fragments name it by.
+#[derive(Debug, Default)]
+struct Held {
+    bytes: Vec<u8>,
+    named: Named,
+}
+
+impl Held {
+    fn of(bytes: Vec<u8>) -> Result<Self> {
+        let named = Named::of(&bytes)?;
+        Ok(Self { bytes, named })
+    }
+}
+
 /// A field device: an identity, a polling address, a primary variable and
 /// the Stream it holds.
 #[derive(Debug)]
@@ -95,14 +105,14 @@ pub struct Device {
     polling: u8,
     units: u8,
     primary_variable: f32,
-    chunk: usize,
-    held: Mutex<Vec<u8>>,
-    arriving: Mutex<Vec<u8>>,
+    fragment: usize,
+    held: Mutex<Held>,
+    arriving: Mutex<Reassembly>,
 }
 
 impl Device {
     /// A device at polling address 0, reading 20.0 in units code 6 (psi),
-    /// answering reads in chunks of [`MAX_CHUNK`].
+    /// answering reads in fragments of [`MAX_FRAGMENT`].
     #[must_use]
     pub fn new(identity: Identity) -> Self {
         Self {
@@ -110,9 +120,9 @@ impl Device {
             polling: 0,
             units: 6,
             primary_variable: 20.0,
-            chunk: MAX_CHUNK,
-            held: Mutex::new(Vec::new()),
-            arriving: Mutex::new(Vec::new()),
+            fragment: MAX_FRAGMENT,
+            held: Mutex::new(Held::default()),
+            arriving: Mutex::new(Reassembly::new()),
         }
     }
 
@@ -129,11 +139,11 @@ impl Device {
         self
     }
 
-    /// Answer command 131 with chunks of at most `chunk` bytes — the wire's
-    /// frame allows [`MAX_CHUNK`], a radio's payload less.
+    /// Answer command 131 with fragments of at most `room` octets — the wire's
+    /// frame allows [`MAX_FRAGMENT`], a radio's payload less.
     #[must_use]
-    pub const fn chunking(mut self, chunk: usize) -> Self {
-        self.chunk = chunk;
+    pub const fn answering_within(mut self, room: usize) -> Self {
+        self.fragment = room;
         self
     }
 
@@ -154,7 +164,7 @@ impl Device {
     /// The Stream the device holds, as the last complete write left it.
     #[must_use]
     pub fn held(&self) -> Vec<u8> {
-        self.held.locked().clone()
+        self.held.locked().bytes.clone()
     }
 
     /// Command 1's answer: the units code and the value as a float.
@@ -178,49 +188,34 @@ impl Device {
     }
 
     fn write(&self, data: &[u8]) -> u8 {
-        let Some((flags, chunk)) = data.split_first() else {
+        if data.len() < fragmented::HEADER {
             return TOO_FEW_BYTES;
-        };
-        let complete = {
-            let mut arriving = self.arriving.locked();
-            if flags & FIRST != 0 {
-                arriving.clear();
+        }
+        let whole = self.arriving.locked().take(data);
+        // A fragment that is not the one due is refused, and the master
+        // writes the Stream again.
+        match whole.and_then(|whole| whole.map(Held::of).transpose()) {
+            Ok(None) => OK,
+            Ok(Some(complete)) => {
+                *self.held.locked() = complete;
+                OK
             }
-            arriving.extend_from_slice(chunk);
-            if flags & LAST == 0 {
-                return OK;
-            }
-            std::mem::take(&mut *arriving)
-        };
-        *self.held.locked() = complete;
-        OK
+            Err(_) => INVALID_SELECTION,
+        }
     }
 
     fn read(&self, data: &[u8]) -> (u8, Vec<u8>) {
         let Some(&index) = data.as_array::<4>() else {
             return (TOO_FEW_BYTES, Vec::new());
         };
-        // The Stream read where it is held, not copied for each chunk.
+        // The Stream read where it is held, not copied for each fragment.
         let held = self.held.locked();
-        // A chunk of nothing is a chunk of one: no read divides by zero.
-        let size = self.chunk.max(1);
-        let chunks = held.chunks(size).count().max(1);
-        let Some(index) = usize::try_from(u32::from_be_bytes(index))
-            .ok()
-            .filter(|index| *index < chunks)
-        else {
-            return (INVALID_SELECTION, Vec::new());
-        };
-        let last = if index == chunks.saturating_sub(1) {
-            LAST
-        } else {
-            0
-        };
-        let first = if index == 0 { FIRST } else { 0 };
-        let chunk = held.chunks(size).nth(index).unwrap_or(&[]);
-        let out = [&[first | last][..], chunk].concat();
-        drop(held);
-        (OK, out)
+        held.named
+            .fragment(&held.bytes, self.fragment, u32::from_be_bytes(index))
+            .map_or_else(
+                || (INVALID_SELECTION, Vec::new()),
+                |fragment| (OK, fragment),
+            )
     }
 }
 
@@ -239,43 +234,33 @@ pub fn answered(response: &[u8]) -> Result<&[u8]> {
     }
 }
 
-/// `bytes` as the command 130 requests that write it, `chunk` bytes at a
-/// time, each a flags byte then the bytes. An empty Stream is one request.
-#[must_use]
-pub fn write_requests(bytes: &[u8], chunk: usize) -> Vec<Vec<u8>> {
-    let chunk = chunk.clamp(1, MAX_CHUNK);
-    let pieces: Vec<&[u8]> = if bytes.is_empty() {
-        vec![&[][..]]
-    } else {
-        bytes.chunks(chunk).collect()
-    };
-    // At least one piece, so the last is one below the count.
-    let last = pieces.len().saturating_sub(1);
-    pieces
-        .into_iter()
-        .enumerate()
-        .map(|(i, piece)| {
-            let flags = if i == 0 { FIRST } else { 0 } | if i == last { LAST } else { 0 };
-            [&[flags][..], piece].concat()
-        })
-        .collect()
-}
-
-/// The command 131 request for chunk `index`.
-#[must_use]
-pub const fn read_request(index: u32) -> [u8; 4] {
-    index.to_be_bytes()
-}
-
-/// A command 131 answer's data: whether it was the last chunk, and the bytes.
+/// `bytes` as the command 130 requests that write it, each a fragment of at
+/// most `room` octets. An empty Stream is one request.
 ///
 /// # Errors
-/// An answer without its flags byte.
-pub fn read_answer(data: &[u8]) -> Result<(bool, &[u8])> {
-    let (flags, chunk) = data
-        .split_first()
-        .ok_or_else(|| protocol_error("a chunk without its flags"))?;
-    Ok((flags & LAST != 0, chunk))
+/// More bytes than a fragment's length says.
+pub fn write_requests(bytes: &[u8], room: usize) -> Result<impl Iterator<Item = Vec<u8>>> {
+    fragmented::fragments(bytes, room.min(MAX_FRAGMENT))
+}
+
+/// The Stream a device holds, whole, a fragment for each command 131
+/// request `ask` puts to it and takes the answer's data of.
+///
+/// # Errors
+/// As `ask`, or fragments that are not one Stream's. Once the first
+/// fragment came each is worth asking again: another Stream was written
+/// meanwhile, or the device went out of reach.
+pub fn read_back(mut ask: impl FnMut(&[u8]) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut arriving = Reassembly::new();
+    let mut fragment = ask(&0u32.to_be_bytes())?;
+    for next in 1..=u32::MAX {
+        let again = |why: TransportError| TransportError::retryable(why.message);
+        if let Some(whole) = arriving.take(&fragment).map_err(again)? {
+            return Ok(whole);
+        }
+        fragment = ask(&next.to_be_bytes()).map_err(again)?;
+    }
+    Err(protocol_error("a Stream that never ends"))
 }
 
 #[cfg(test)]
@@ -310,51 +295,63 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_is_written_in_chunks_and_read_back_in_chunks() {
-        let device = device().chunking(4);
+    fn a_stream_is_written_in_fragments_and_read_back_in_fragments() {
+        let device = device().answering_within(fragmented::HEADER + 4);
         let stream: Vec<u8> = (0..10).collect();
-        let requests = write_requests(&stream, 3);
+        let written = |bytes: &[u8]| {
+            write_requests(bytes, fragmented::HEADER + 3)
+                .expect("named")
+                .collect::<Vec<_>>()
+        };
+        let requests = written(&stream);
         assert_eq!(requests.len(), 4);
-        assert_eq!(requests[0], [FIRST, 0, 1, 2]);
-        assert_eq!(requests[3], [LAST, 9]);
         for request in &requests {
             assert_eq!(device.answer(WRITE_STREAM, request), [OK, 0]);
         }
         assert_eq!(device.held(), stream);
-        let mut back = Vec::new();
-        for index in 0.. {
-            let answer = device.answer(READ_STREAM, &read_request(index));
-            let (last, chunk) = read_answer(answered(&answer).expect("ok")).expect("chunk");
-            back.extend_from_slice(chunk);
-            if last {
-                break;
-            }
-        }
-        assert_eq!(back, stream);
+        let ask = |index: &[u8]| answered(&device.answer(READ_STREAM, index)).map(<[u8]>::to_vec);
+        assert_eq!(read_back(ask).expect("read"), stream);
         assert_eq!(
-            device.answer(READ_STREAM, &read_request(3))[0],
+            device.answer(READ_STREAM, &3u32.to_be_bytes())[0],
             INVALID_SELECTION
         );
         assert_eq!(device.answer(READ_STREAM, &[1])[0], TOO_FEW_BYTES);
         assert_eq!(device.answer(WRITE_STREAM, &[])[0], TOO_FEW_BYTES);
-        assert_matches!(read_answer(&[]), Err(_));
+        // Another Stream written as it is read back: neither, and asked again.
+        let error = read_back(|index| {
+            let answer = ask(index);
+            for request in written(b"another Stream") {
+                assert_eq!(device.answer(WRITE_STREAM, &request)[0], OK);
+            }
+            answer
+        });
+        assert!(error.expect_err("two Streams").retryable);
     }
 
     #[test]
-    fn an_empty_stream_is_one_chunk_each_way() {
+    fn a_write_with_a_fragment_lost_or_repeated_leaves_what_was_held() {
         let device = device();
-        assert_eq!(write_requests(&[], 100), vec![vec![FIRST | LAST]]);
-        assert_eq!(device.answer(WRITE_STREAM, &[FIRST | LAST]), [OK, 0]);
-        assert_eq!(device.held(), [] as [u8; 0]);
-        let answer = device.answer(READ_STREAM, &read_request(0));
-        assert_eq!(answered(&answer).expect("ok"), [FIRST | LAST]);
-    }
-
-    #[test]
-    fn a_write_that_starts_over_forgets_what_came_before() {
-        let device = device();
-        assert_eq!(device.answer(WRITE_STREAM, &[FIRST, 1, 2]), [OK, 0]);
-        assert_eq!(device.answer(WRITE_STREAM, &[FIRST | LAST, 3]), [OK, 0]);
-        assert_eq!(device.held(), [3]);
+        let requests: Vec<_> = write_requests(&[7; 30], fragmented::HEADER + 10)
+            .expect("named")
+            .collect();
+        for came in [[0, 2], [0, 0], [0, 1]] {
+            let answers = came.map(|at| device.answer(WRITE_STREAM, &requests[at])[0]);
+            let last = if came == [0, 2] {
+                INVALID_SELECTION
+            } else {
+                OK
+            };
+            assert_eq!(answers, [OK, last], "{came:?}");
+            assert_eq!(device.held(), [] as [u8; 0]);
+        }
+        assert_eq!(
+            device.answer(WRITE_STREAM, &requests[1])[0],
+            INVALID_SELECTION
+        );
+        assert_eq!(
+            device.answer(WRITE_STREAM, &requests[2])[0],
+            INVALID_SELECTION
+        );
+        assert_eq!(device.held(), [] as [u8; 0], "the end alone is no Stream");
     }
 }

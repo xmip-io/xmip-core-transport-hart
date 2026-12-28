@@ -7,7 +7,7 @@
 //! polling address keeps silent. A device in burst mode speaks unasked, which
 //! [`OnTheBus::burst`] puts on the bus. The loopback pair is a master and one
 //! device on a fresh bus; the far end is the device holding what the master
-//! wrote, read back a chunk at a time.
+//! wrote, read back a fragment at a time.
 //!
 //! Until 2026-09-24 the device sat on a line of its own that no other device
 //! could share (open problem 24).

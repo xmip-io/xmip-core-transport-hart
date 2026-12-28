@@ -8,14 +8,14 @@
 
 //! Streams that arrive from HART field devices. One command's data is one
 //! Stream: a burst-mode device's variable as it comes, or a Stream the
-//! device holds, read back a chunk at a time.
+//! device holds, read back a fragment at a time.
 //!
 //! HART is the 4-20 mA loop's second channel: a 1200-baud FSK signal on
 //! the same two wires, a master asking and a transmitter answering, on
 //! every process plant built since the eighties. What is here is the frame
 //! — preambles, a delimiter, a short or long address, a command, the data
 //! and an XOR — commands 0 and 1, and two device-specific commands that
-//! carry a Stream in chunks, which is how a device takes anything larger
+//! carry a Stream in fragments, which is how a device takes anything larger
 //! than a frame. A Send Location writes a Stream to a device; a Receive
 //! Location takes what the line carries, a burst-mode device's variable
 //! included, or reads the Stream a device holds.
@@ -65,7 +65,7 @@ pub use frame::{Address, Frame, Kind};
 #[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
 #[cfg(feature = "default")]
 use transport::line::Line;
 #[cfg(feature = "default")]
@@ -156,7 +156,7 @@ impl HartTransport {
         Identity::from_identify(&self.request(&self.address, 0, &[])?)
     }
 
-    /// Write `bytes` to the device at `address`, a chunk per request.
+    /// Write `bytes` to the device at `address`, a fragment per request.
     ///
     /// # Errors
     /// As [`Self::request`].
@@ -164,32 +164,22 @@ impl HartTransport {
         // Commands 130 and 131 are one-byte commands: the frame's command
         // byte is their low byte.
         let [command, _] = device::WRITE_STREAM.to_le_bytes();
-        for request in device::write_requests(bytes, device::MAX_CHUNK) {
+        for request in device::write_requests(bytes, device::MAX_FRAGMENT)? {
             self.request(address, command, &request)?;
         }
         Ok(())
     }
 
-    /// Read the Stream the device holds, whole, a chunk per request. The
+    /// Read the Stream the device holds, whole, a fragment per request. The
     /// device keeps holding it.
     ///
     /// # Errors
-    /// As [`Self::request`], or a device that never says "last".
+    /// As [`Self::request`], or fragments that are not one Stream's.
     pub fn read_stream(&self) -> Result<Taken> {
         let [command, _] = device::READ_STREAM.to_le_bytes();
-        let mut bytes = Vec::new();
-        for index in 0..u32::MAX {
-            let answer = self.request(&self.address, command, &device::read_request(index))?;
-            let (last, chunk) = device::read_answer(&answer)?;
-            bytes.extend_from_slice(chunk);
-            if last {
-                let origin = self.origin_with(&self.address, format_args!("?command={command}"));
-                return Ok(
-                    Taken::new(origin, bytes).observing(HART_ADDRESS, self.address.to_string())
-                );
-            }
-        }
-        Err(protocol_error("a Stream that never ends"))
+        let bytes = device::read_back(|index| self.request(&self.address, command, index))?;
+        let origin = self.origin_with(&self.address, format_args!("?command={command}"));
+        Ok(Taken::new(origin, bytes).observing(HART_ADDRESS, self.address.to_string()))
     }
 
     /// The next frame on the line as a Stream, whole — a burst, or an
@@ -250,6 +240,10 @@ impl Transport for HartTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one HART frame carries the whole body")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one HART frame carries the whole body")
     }
 
     /// `target` may name an address, `hart://line/7`, overriding the
